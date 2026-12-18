@@ -8,7 +8,7 @@ from canopen import SdoCommunicationError
 from PySide6.QtCore import Property, QObject, Signal, Slot
 from PySide6.QtQml import QmlElement
 
-from canopen_app.can_service import CanService, CanServiceError
+from canopen_app.can_service import CanService
 from canopen_app.measurement_processor import DiagramType, MeasurementProcessor
 from canopen_app.ui_adapter import UiAdapter
 
@@ -52,7 +52,7 @@ class ApplicationController(QObject):
         try:
             eds_path = path.join(str(self._base_dir), self._eds_name)
             self.can_service = CanService(eds_path)
-        except CanServiceError as error:
+        except (FileNotFoundError, ValueError) as error:
             self.can_service = None
             self.startup_error = error
             self.ui.report_error(error)
@@ -64,6 +64,7 @@ class ApplicationController(QObject):
             self._bus_state_lock = threading.RLock()
             self._bus_active = False
             self._bus_busy = False
+            self._stop_reading_pending = False
             self.search_ports()
 
     @Slot()
@@ -96,10 +97,12 @@ class ApplicationController(QObject):
     def _worker_start_bus_reading(self):
         try:
             self.can_service.connect()
-        except (can.exceptions.CanError, OSError, ValueError) as e:
+        except (can.exceptions.CanError, OSError, ValueError, serial.SerialException, serial.SerialTimeoutException) as e:
             self.ui.report_error(e)
-            self._set_bus_active(False)
-            self._set_bus_busy(False)
+            with self._bus_state_lock:
+                if not self._stop_reading_pending:
+                    self._set_bus_active(False)
+                    self._set_bus_busy(False)
             return
         self._worker_bus_reading()
 
@@ -117,7 +120,6 @@ class ApplicationController(QObject):
                 self.read_stop_event.wait(self.time_sec_interval)
         except (
                 SdoCommunicationError,
-                CanServiceError,
                 can.exceptions.CanOperationError,
                 can.exceptions.CanError,
                 AttributeError,
@@ -127,9 +129,14 @@ class ApplicationController(QObject):
         ) as e:
             self.ui.report_error(e)
             self.read_stop_event.set()
-            self.can_service.disconnect()
-            self._set_bus_active(False)
-            self._set_bus_busy(False)
+            with self._bus_state_lock:
+                stop_pending = self._stop_reading_pending
+            if not stop_pending:
+                self.can_service.disconnect()
+                with self._bus_state_lock:
+                    if not self._stop_reading_pending:
+                        self._set_bus_active(False)
+                        self._set_bus_busy(False)
 
     @Slot()
     def stop_reading(self):
@@ -137,26 +144,29 @@ class ApplicationController(QObject):
             if self._bus_busy:
                 return
             self._set_bus_busy(True)
-        self.read_stop_event.set()
-        worker = self.worker
-        if worker is None or not worker.is_alive():
-            self._finish_stop_reading()
+            self._stop_reading_pending = True
+            self.read_stop_event.set()
+            worker = self.worker
+        if not worker or not worker.is_alive():
+            self._finish_stop_reading(worker)
             return
-        threading.Thread(target=self._finish_stop_reading, daemon=True).start()
+        threading.Thread(target=self._finish_stop_reading, args=(worker,), daemon=True).start()
 
-    def _finish_stop_reading(self):
-        worker = self.worker
-        if worker and worker is not threading.current_thread():
-            worker.join(1.0)
+    def _finish_stop_reading(self, worker=None):
+        if worker is None:
+            worker = self.worker
+        if worker is threading.current_thread():
+            return
+        if worker:
+            worker.join()
         with self._bus_state_lock:
-            if worker and worker.is_alive():
-                self._set_bus_busy(False)
+            if self.worker is not worker:
                 return
-            if self.worker is worker:
-                self.worker = None
             if self.can_service:
                 self.can_service.disconnect()
+            self.worker = None
             self._set_bus_active(False)
+            self._stop_reading_pending = False
             self._set_bus_busy(False)
 
     def _set_bus_active(self, active: bool):

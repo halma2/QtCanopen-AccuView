@@ -27,8 +27,11 @@ clib.bt_has_connect_permission.restype = c_bool
 clib.bt_write.argtypes = [c_char_p, c_int, c_int]
 clib.bt_write.restype = c_int
 
+def android_is_bluetooth_device(port: str) -> bool:
+    return port.startswith("bt://")
+
 def android_serial_for_url(url, *args, **kwargs):
-    if str(url).startswith("bt://"):
+    if android_is_bluetooth_device(str(url)):
         return AndroidBluetoothSerial(url, *args, **kwargs)
     return AndroidUsbSerial(url, *args, **kwargs)
 
@@ -48,9 +51,6 @@ def android_usb_permission_granted(name: str) -> bool:
 def android_usb_request_permission(name: str) -> bool:
     return clib.usb_request_permission(name.encode("utf-8")) == 1
 
-def android_is_bluetooth_device(port: str) -> bool:
-    return port.startswith("bt://")
-
 def android_bluetooth_permission_granted():
     return clib.bt_has_connect_permission()
 
@@ -61,7 +61,7 @@ def android_get_bt_mac_address(port: str) -> str | None:
     return port[5:] if android_is_bluetooth_device(port) else None
 
 def android_bluetooth_get_device_class(port: str) -> int:
-    return clib.bt_get_device_class(android_get_bt_mac_address(port).encode('ascii'))
+    return clib.bt_get_device_class(android_get_bt_mac_address(port).encode())
 
 
 class AndroidSerial(ABC):
@@ -247,7 +247,7 @@ def open_serial(
 ) -> AndroidSerial:
     """Used for opening UART communication."""
     port = str(port)
-    if port.startswith("bt:"):
+    if android_is_bluetooth_device(port):
         return AndroidBluetoothSerial(
             port=port,
             baudrate=baudrate,

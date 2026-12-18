@@ -1,12 +1,11 @@
 import struct
 import threading
 import time
-
 from can import CanError
 from canopen import Network, SdoCommunicationError
 
-class CanServiceError(RuntimeError):
-    """A CAN-szolgáltatás inicializálási vagy kapcsolódási hibája."""
+from canopen_app import application_controller
+
 
 class CanService:
     def __init__(
@@ -29,16 +28,30 @@ class CanService:
         self.network = Network()
         try:
             self.node = self.network.add_node(1, self.eds_path)
-        except (FileNotFoundError, ValueError) as e:
-            raise CanServiceError(str(e)) from e
+        except (FileNotFoundError, ValueError):
+            raise
+
+    def is_slcan_bt_ready(self) -> bool:
+        import serial #todo: maradjon itt?
+        try:
+            with serial.Serial(self.port, baudrate=115200, timeout=0.5, write_timeout=0.5) as ser:
+                ser.reset_input_buffer()
+                ser.write(b"V\r")  # Standard SLCAN command: Get hardware/firmware version
+                response = ser.read(1)  # Must receive at least 1 byte (e.g., 'V' or '\x07' bell)
+                return len(response) > 0
+        except (serial.SerialException, serial.SerialTimeoutException):
+            raise ConnectionError
 
     def connect(self):
         with self._connection_lock:
             if self.connected:
                 return
             try:
+                if not application_controller.is_android_platform():
+                    if not self.is_slcan_bt_ready():
+                        raise OSError(f"SLCAN device at {self.port} is not ready")
                 self.network.connect(bustype="slcan", channel=self.port, bitrate=250_000, sleep_after_open=0)
-            except (CanError, OSError, ValueError):
+            except (CanError, OSError, ValueError, ConnectionError):
                 self._release_broken_connection()
                 raise
             self.connected = True
